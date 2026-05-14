@@ -1,6 +1,12 @@
 <script lang="ts">
   // Top-level orchestrator. Holds the worker client and the state machine:
-  //   idle → parsing → ready → matching → results
+  //   idle → previewing → parsing → ready → matching → results
+  //
+  // The 'previewing' phase runs the auto-detect heuristic and, when it's
+  // confident AND no line-skipping is needed, transitions straight to
+  // 'parsing' — the user never sees the setup screen for vanilla CSVs.
+  // When the heuristic is unsure (mixed delimiters, metadata preamble, …)
+  // the CsvSetup component renders and the user confirms before we parse.
   //
   // Single source of state per concern — file/parse, column config, paste,
   // results — so each child component can `bind:` what it needs.
@@ -9,17 +15,23 @@
   import FilePicker from './components/FilePicker.svelte';
   import ColumnPicker from './components/ColumnPicker.svelte';
   import type { ColumnConfig } from './components/ColumnPicker.svelte';
+  import CsvSetup from './components/CsvSetup.svelte';
   import PasteInput from './components/PasteInput.svelte';
   import ResultsTable from './components/ResultsTable.svelte';
   import ProgressBar from './components/ProgressBar.svelte';
   import ExportButton from './components/ExportButton.svelte';
   import { WorkerClient } from './lib/workerClient';
-  import type { ColumnSpec, MatchRow } from './lib/protocol';
+  import type { ColumnSpec, MatchRow, ParseOptions } from './lib/protocol';
+  import { DELIM } from './lib/protocol';
 
-  type Phase = 'idle' | 'parsing' | 'ready' | 'matching' | 'results';
+  type Phase = 'idle' | 'previewing' | 'parsing' | 'ready' | 'matching' | 'results';
 
   let phase = $state<Phase>('idle');
   let fileName = $state<string | null>(null);
+  // Held across the ready phase so the "Configure parsing" link can re-enter
+  // the setup step without a fresh file pick.
+  let pendingFile = $state<File | null>(null);
+  let parseOpts = $state<ParseOptions>({ delimiter: DELIM.comma, skipLines: 0 });
   let headers = $state<string[]>([]);
   let rowCount = $state(0);
   let cacheHit = $state(false);
@@ -35,11 +47,32 @@
 
   async function handleFile(file: File) {
     error = null;
-    phase = 'parsing';
     fileName = file.name;
+    // Stay in 'idle' (FilePicker visible) while the ~50 ms detection
+    // round-trip runs. Crucially, we set `parseOpts` BEFORE `phase`, so
+    // when CsvSetup mounts its `initialOpts` already reflects the
+    // detected delimiter — not a stale default.
+    try {
+      const r = await client.preview(file, null);
+      parseOpts = r.effectiveOpts;
+      pendingFile = file;
+      if (r.confident && r.effectiveOpts.skipLines === 0) {
+        await beginParse(file, r.effectiveOpts);
+      } else {
+        phase = 'previewing';
+      }
+    } catch (err) {
+      error = err instanceof Error ? err.message : String(err);
+      phase = 'idle';
+      pendingFile = null;
+    }
+  }
+
+  async function beginParse(file: File, opts: ParseOptions) {
+    phase = 'parsing';
     parseProgress = { bytesRead: 0, totalBytes: file.size };
     try {
-      const res = await client.open(file, true, (p) => {
+      const res = await client.open(file, true, opts, (p) => {
         parseProgress = { bytesRead: p.bytesRead, totalBytes: p.totalBytes };
       });
       headers = res.headers;
@@ -55,8 +88,21 @@
       phase = 'ready';
     } catch (err) {
       error = err instanceof Error ? err.message : String(err);
-      phase = 'idle';
+      // Land back in the setup step with the offending opts pre-filled so
+      // the user can adjust without re-picking the file.
+      phase = 'previewing';
     }
+  }
+
+  function onSetupConfirm(opts: ParseOptions) {
+    parseOpts = opts;
+    if (pendingFile) beginParse(pendingFile, opts);
+  }
+
+  function reopenSetup() {
+    // Re-enter the setup step from the ready phase. CsvSetup re-runs the
+    // preview itself, so we don't need to clear anything else.
+    if (pendingFile) phase = 'previewing';
   }
 
   async function runMatch() {
@@ -103,6 +149,8 @@
     headers = [];
     rowCount = 0;
     fileName = null;
+    pendingFile = null;
+    parseOpts = { delimiter: DELIM.comma, skipLines: 0 };
     columnConfigs = [];
     pasteText = '';
     phase = 'idle';
@@ -132,6 +180,14 @@
 
   {#if phase === 'idle'}
     <FilePicker onpick={handleFile} />
+  {:else if phase === 'previewing' && pendingFile}
+    <CsvSetup
+      file={pendingFile}
+      initialOpts={parseOpts}
+      {client}
+      onconfirm={onSetupConfirm}
+      oncancel={newFile}
+    />
   {:else if phase === 'parsing'}
     <div class="rounded border border-zinc-200 bg-white p-6">
       <p class="text-sm text-zinc-700 mb-3">
@@ -154,12 +210,21 @@
           {rowCount.toLocaleString()} rows × {headers.length} columns
           {#if cacheHit}<span class="text-emerald-600 ml-2 text-xs">⚡ from cache</span>{/if}
         </span>
-        <button
-          class="text-xs text-zinc-500 hover:underline"
-          onclick={newFile}
-        >
-          Choose another file
-        </button>
+        <div class="flex gap-3">
+          <button
+            class="text-xs text-zinc-500 hover:underline"
+            onclick={reopenSetup}
+            disabled={phase === 'matching'}
+          >
+            Configure parsing
+          </button>
+          <button
+            class="text-xs text-zinc-500 hover:underline"
+            onclick={newFile}
+          >
+            Choose another file
+          </button>
+        </div>
       </div>
 
       <ColumnPicker {headers} bind:configs={columnConfigs} bind:firstMatchOnly />

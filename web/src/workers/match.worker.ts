@@ -5,14 +5,25 @@
 // Lifecycle:
 //   1. First message arrives → lazy-init: load WASM, initThreadPool, install
 //      panic hook. Done once per worker process.
-//   2. OpenFile → check IDB cache by file key; on miss, stream `file.stream()`
-//      into wasm.feedChunk, then finishParse + serializeStore + cache write.
-//   3. Match → wasm.matchValues; ship MatchRow[] back to main thread.
-//   4. Clear → wasm.clearStore.
+//   2. Preview → load (or reuse) the first ~128 KB of the file; optionally
+//      run wasm.detectDelimiter; run wasm.previewParse and ship a sample.
+//      Stateless — never touches the global store.
+//   3. OpenFile → check IDB cache by (file id + opts); on miss, stream
+//      `file.stream()` into wasm.feedChunk, then finishParse(opts) +
+//      serializeStore + cache write.
+//   4. Match → wasm.matchValues; ship MatchRow[] back to main thread.
+//   5. Clear → wasm.clearStore; drop the preview-sample cache.
 
 import init, * as wasm from './wasm/matchy_matchy.js';
-import type { MainMsg, WorkerMsg, MatchOptions } from '../lib/protocol';
-import { cacheKeyFor, getCache, putCache } from '../lib/idb';
+import type {
+  MainMsg,
+  WorkerMsg,
+  MatchOptions,
+  ParseOptions,
+  CsvPreview,
+  DetectResult,
+} from '../lib/protocol';
+import { cacheKeyFor, fileIdentityKey, getCache, putCache } from '../lib/idb';
 
 const ctx: DedicatedWorkerGlobalScope = self as any;
 
@@ -33,19 +44,42 @@ function post(msg: WorkerMsg) {
   ctx.postMessage(msg);
 }
 
+// ---------- preview sample cache ----------
+// The setup step re-issues a Preview on every debounced config change. We
+// keep the first 128 KB of the picked file in memory so those round-trips
+// don't re-touch disk. Keyed by file identity (name+size+lastModified).
+const PREVIEW_SAMPLE_BYTES = 128 * 1024;
+let previewFileKey: string | null = null;
+let previewSample: Uint8Array | null = null;
+
+async function loadPreviewSample(file: File): Promise<Uint8Array> {
+  const key = fileIdentityKey(file);
+  if (key === previewFileKey && previewSample) return previewSample;
+  const slice = file.slice(0, PREVIEW_SAMPLE_BYTES);
+  const buf = new Uint8Array(await slice.arrayBuffer());
+  previewFileKey = key;
+  previewSample = buf;
+  return buf;
+}
+
 ctx.onmessage = async (e: MessageEvent<MainMsg>) => {
   const msg = e.data;
   try {
     await ensureInit();
     switch (msg.type) {
       case 'OpenFile':
-        await handleOpenFile(msg.id, msg.file, msg.useCache);
+        await handleOpenFile(msg.id, msg.file, msg.useCache, msg.opts);
+        break;
+      case 'Preview':
+        await handlePreview(msg.id, msg.file, msg.opts);
         break;
       case 'Match':
         await handleMatch(msg.id, msg.inputs, msg.opts);
         break;
       case 'Clear':
         wasm.clearStore();
+        previewFileKey = null;
+        previewSample = null;
         post({ id: msg.id, type: 'Ready' });
         break;
     }
@@ -58,12 +92,40 @@ ctx.onmessage = async (e: MessageEvent<MainMsg>) => {
   }
 };
 
+async function handlePreview(
+  id: number,
+  file: File,
+  opts: ParseOptions | null
+): Promise<void> {
+  const sample = await loadPreviewSample(file);
+  // Auto-detect runs after `skipLines` (so a metadata preamble doesn't
+  // pollute the heuristic) — that holds whether opts is null (initial pick)
+  // or user-supplied (so the "detected: X" badge stays meaningful as the
+  // user adjusts skip-lines).
+  const det = wasm.detectDelimiter(
+    sample,
+    opts?.skipLines ?? 0
+  ) as DetectResult;
+  const effective: ParseOptions =
+    opts ?? { delimiter: det.delimiter, skipLines: 0 };
+  const preview = wasm.previewParse(sample, effective) as CsvPreview;
+  post({
+    id,
+    type: 'PreviewDone',
+    preview,
+    detectedDelimiter: det.delimiter,
+    confident: det.confident,
+    effectiveOpts: effective,
+  });
+}
+
 async function handleOpenFile(
   id: number,
   file: File,
-  useCache: boolean
+  useCache: boolean,
+  opts: ParseOptions
 ): Promise<void> {
-  const key = cacheKeyFor(file);
+  const key = cacheKeyFor(file, opts);
 
   if (useCache) {
     const hit = await getCache(key);
@@ -110,7 +172,7 @@ async function handleOpenFile(
     }
   }
 
-  const summary = wasm.finishParse() as { headers: string[]; rowCount: number };
+  const summary = wasm.finishParse(opts) as { headers: string[]; rowCount: number };
 
   // Best-effort cache write — failure here shouldn't break the match flow
   // (quota exceeded, private-mode, etc.).

@@ -37,11 +37,13 @@ pub mod test_api {
     pub use crate::matcher::match_all;
     pub use crate::store::CsvStore;
 
-    /// One-shot parse of an in-memory CSV byte buffer.
+    /// One-shot parse of an in-memory CSV byte buffer with default options
+    /// (comma delimiter, no skipped lines). Wire-level callers go through
+    /// `finishParse` and pass explicit `ParseOptions`.
     pub fn parse_bytes(bytes: &[u8]) -> Result<CsvStore, MatchyError> {
         let mut pb = ParseBuffer::new();
         pb.extend(bytes);
-        pb.finish()
+        pb.finish(&crate::types::ParseOptions::default())
     }
 
     /// Postcard round-trip, mirroring `serializeStore` + `loadStore`.
@@ -102,22 +104,43 @@ pub fn feed_chunk(bytes: &[u8]) -> Result<u32, MatchyError> {
     Ok(pb.byte_len() as u32)
 }
 
-/// Consume the parse buffer, parse all rows, and install the resulting
-/// store. Returns `{ headers, rowCount }`.
+/// Consume the parse buffer, parse all rows under the supplied options, and
+/// install the resulting store. Returns `{ headers, rowCount }`. `opts` is a
+/// `ParseOptions` (delimiter + skipLines).
 #[wasm_bindgen(js_name = finishParse)]
-pub fn finish_parse() -> Result<JsValue, MatchyError> {
+pub fn finish_parse(opts: JsValue) -> Result<JsValue, MatchyError> {
+    let opts: types::ParseOptions = serde_wasm_bindgen::from_value(opts)?;
     let pb = parse_lock()
         .lock()
         .unwrap()
         .take()
         .ok_or_else(|| MatchyError::Parse("beginParse not called".into()))?;
-    let new_store = pb.finish()?;
+    let new_store = pb.finish(&opts)?;
     let summary = StoreSummary {
         headers: new_store.headers.clone(),
         row_count: new_store.row_count(),
     };
     *store_lock().lock().unwrap() = Some(new_store);
     Ok(serde_wasm_bindgen::to_value(&summary)?)
+}
+
+/// Stateless preview: given a small byte sample and `ParseOptions`, return
+/// `{ headers, rows }` capped at 20 rows. Does NOT install a store — this
+/// powers the UI's live setup-step table without disturbing any cached parse.
+#[wasm_bindgen(js_name = previewParse)]
+pub fn preview_parse_js(bytes: &[u8], opts: JsValue) -> Result<JsValue, MatchyError> {
+    let opts: types::ParseOptions = serde_wasm_bindgen::from_value(opts)?;
+    let preview = parse::preview_parse(bytes, &opts, 20)?;
+    Ok(serde_wasm_bindgen::to_value(&preview)?)
+}
+
+/// Heuristic delimiter detection on a small sample. Returns the best of
+/// `, ; \t |` plus a `confident` flag the UI uses to decide whether the
+/// setup step can be skipped entirely. See `parse::detect_delimiter`.
+#[wasm_bindgen(js_name = detectDelimiter)]
+pub fn detect_delimiter_js(bytes: &[u8], skip_lines: u32) -> Result<JsValue, MatchyError> {
+    let result = parse::detect_delimiter(bytes, skip_lines);
+    Ok(serde_wasm_bindgen::to_value(&result)?)
 }
 
 /// Run a match. `inputs` is `string[]` (the pasted values, original form),

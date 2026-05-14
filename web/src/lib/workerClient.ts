@@ -10,6 +10,8 @@ import type {
   WorkerMsg,
   MatchOptions,
   MatchRow,
+  ParseOptions,
+  CsvPreview,
 } from './protocol';
 
 interface Pending {
@@ -59,6 +61,7 @@ export class WorkerClient {
     if (
       msg.type === 'Ready' ||
       msg.type === 'ParseDone' ||
+      msg.type === 'PreviewDone' ||
       msg.type === 'MatchDone'
     ) {
       p.resolve(msg);
@@ -89,11 +92,12 @@ export class WorkerClient {
   async open(
     file: File,
     useCache: boolean,
+    opts: ParseOptions,
     onProgress?: (p: ParseProgress) => void
   ): Promise<{ headers: string[]; rowCount: number; cacheHit: boolean }> {
     const reply = await this.send<
       Extract<WorkerMsg, { type: 'ParseDone' }>
-    >({ type: 'OpenFile', file, useCache }, (m) => {
+    >({ type: 'OpenFile', file, useCache, opts }, (m) => {
       if (m.type === 'ParseProgress') {
         onProgress?.({ bytesRead: m.bytesRead, totalBytes: m.totalBytes });
       }
@@ -102,6 +106,29 @@ export class WorkerClient {
       headers: reply.headers,
       rowCount: reply.rowCount,
       cacheHit: reply.cacheHit,
+    };
+  }
+
+  // Stateless one-shot preview. `opts: null` asks the worker to run
+  // auto-detect first and pick the delimiter itself; callers pass an
+  // explicit `ParseOptions` from the live setup form on every change.
+  async preview(
+    file: File,
+    opts: ParseOptions | null
+  ): Promise<{
+    preview: CsvPreview;
+    detectedDelimiter: number;
+    confident: boolean;
+    effectiveOpts: ParseOptions;
+  }> {
+    const reply = await this.send<
+      Extract<WorkerMsg, { type: 'PreviewDone' }>
+    >({ type: 'Preview', file, opts });
+    return {
+      preview: reply.preview,
+      detectedDelimiter: reply.detectedDelimiter,
+      confident: reply.confident,
+      effectiveOpts: reply.effectiveOpts,
     };
   }
 
