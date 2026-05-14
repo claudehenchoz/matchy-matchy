@@ -1,0 +1,31 @@
+services:
+  app:
+    build:
+      context: .
+      target: dist
+    image: matchy-matchy:latest
+    # Copy the built bundle into a shared volume on startup, then idle.
+    # Caddy reads from the same volume.
+    command: sh -c "cp -r /dist/. /srv/ && sleep infinity"
+    volumes:
+      - site:/srv
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - app
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"   # HTTP/3
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - site:/srv:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  site:
+  caddy_data:
+  caddy_config:
