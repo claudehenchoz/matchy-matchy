@@ -1,0 +1,10 @@
+# Cross-origin isolation — required for SharedArrayBuffer, which
+# wasm-bindgen-rayon needs to spin up its worker pool. Without these,
+# the worker fails on first use with
+# "WebAssembly.Memory object could not be cloned."
+#
+# Format is the Cloudflare Pages / Netlify `_headers` syntax. Vite copies
+# `public/` verbatim into `dist/`, so the deployed artifact carries this.
+/*
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Embedder-Policy: require-corp

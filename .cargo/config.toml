@@ -3,9 +3,32 @@
 # flags apply ONLY when building for wasm32, so native `cargo test` runs are
 # unaffected.
 #
+# The `link-arg` entries are belt-and-suspenders: older rustc would auto-emit
+# them when `+atomics` was set, but on recent nightlies (mid-2025+) we need
+# to pass them explicitly to lld or the resulting `WebAssembly.Memory` ends
+# up non-shared and the worker fails with
+# "WebAssembly.Memory object could not be cloned." when wasm-bindgen-rayon
+# tries to postMessage it to the worker pool.
+#
+#   --shared-memory + --max-memory  →  emit a shared, bounded memory
+#   --import-memory                 →  JS owns the SAB and imports it in
+#   --export=__wasm_init_tls etc.   →  wasm-bindgen's threads transform
+#                                      needs these symbols visible
+#
 # `-Z build-std=panic_abort,std` is intentionally NOT here: putting it under
 # [unstable] would make every cargo invocation (including native) try to
 # rebuild std. Instead we pass it at wasm-pack invocation time — see
 # `build-wasm.sh` and `web/package.json` scripts.
 [target.wasm32-unknown-unknown]
-rustflags = ["-C", "target-feature=+atomics,+bulk-memory,+mutable-globals"]
+rustflags = [
+  "-C", "target-feature=+atomics,+bulk-memory,+mutable-globals",
+  "-C", "link-arg=--shared-memory",
+  "-C", "link-arg=--max-memory=4294967296",
+  "-C", "link-arg=--import-memory",
+  "-C", "link-arg=--export=__wasm_init_tls",
+  "-C", "link-arg=--export=__tls_size",
+  "-C", "link-arg=--export=__tls_align",
+  "-C", "link-arg=--export=__tls_base",
+  "-C", "link-arg=--export=__stack_pointer",
+  "-C", "link-arg=--export=__heap_base",
+]
